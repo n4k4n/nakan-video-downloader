@@ -12,7 +12,8 @@ I used to keep a note with yt-dlp commands and paste them into the terminal ever
 - **MP4 that editing apps open.** In *MP4 for editing* mode it picks the best quality and only re-encodes to H.264 / AAC when the source isn't already, so 1080p usually downloads with no conversion and 4K VP9/AV1 gets converted at high quality (CRF 18).
 - **Original** mode keeps the file untouched, and **Audio only** saves an MP3.
 - **Max resolution** cap (4K, 1440p, 1080p, 720p) to skip long downloads and conversions.
-- **Cookies from your browser** for sites that need you logged in, like Instagram.
+- **Whole Instagram posts.** Carousels come down complete, photos and videos, named in post order (`user_POST_01.jpg`, `user_POST_02.mp4`…). Image posts on other sites (Reddit galleries, X, Pinterest…) are downloaded too, via [gallery-dl](https://github.com/mikf/gallery-dl), which is built in.
+- **Cookies from your browser** for sites that need you logged in. Instagram photos usually need it.
 - Several links at once, one per line, and whole playlists when you want them.
 - Windows and macOS (Apple Silicon and Intel).
 
@@ -38,7 +39,7 @@ The app isn't signed with a paid Apple/Microsoft certificate, so the first time 
    - *Original (no conversion)* for the exact file the site serves.
    - *Audio only (MP3)*.
 4. Optionally set a **Max resolution**.
-5. For Instagram, private or age-restricted videos, choose the browser where you're logged in under **Cookies from browser**. On Windows, Firefox is the most reliable; Chrome needs to be fully closed. On Mac, Safari may ask for Full Disk Access.
+5. For Instagram (needed for the photos in a post), private or age-restricted videos, choose the browser where you're logged in under **Cookies from browser**. On Windows, Firefox is the most reliable; Chrome needs to be fully closed. On Mac, Safari may ask for Full Disk Access.
 6. Check **Save to** (Downloads by default) and click **Download**.
 7. When it's done, click **Open folder** to find the file.
 
@@ -56,6 +57,6 @@ Pushing to `main` (or a tag like `v1.0.0`) builds Windows and macOS versions on 
 
 ## Credits
 
-Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp), [Deno](https://deno.com), [FFmpeg](https://ffmpeg.org) (via [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)) and [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter). See [NOTICE.md](NOTICE.md).
+Built on [yt-dlp](https://github.com/yt-dlp/yt-dlp), [gallery-dl](https://github.com/mikf/gallery-dl), [Deno](https://deno.com), [FFmpeg](https://ffmpeg.org) (via [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)) and [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter). See [NOTICE.md](NOTICE.md).
 
 Please only download content you have the right to use.

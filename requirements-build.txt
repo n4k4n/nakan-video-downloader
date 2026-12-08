@@ -1,5 +1,6 @@
 customtkinter==5.2.2
 certifi
+gallery-dl
 imageio-ffmpeg
 pyinstaller>=6.10
 pillow

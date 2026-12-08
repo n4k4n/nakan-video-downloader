@@ -9,8 +9,21 @@ without installing anything by hand.
   app-data folder. yt-dlp updates itself once a day.
 """
 
-import json
 import os
+import sys
+
+# When the app re-launches itself with --gallery-dl it acts as the bundled
+# gallery-dl and exits. Output goes to the file in NVD_LOG, because a windowed
+# app has no usable stdout on Windows.
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--gallery-dl":
+    _log = os.environ.get("NVD_LOG")
+    if _log:
+        sys.stdout = sys.stderr = open(_log, "a", encoding="utf-8", buffering=1)
+    import gallery_dl
+    sys.argv = ["gallery-dl"] + sys.argv[2:]
+    sys.exit(gallery_dl.main())
+
+import json
 import platform
 import queue
 import re
@@ -19,7 +32,7 @@ import signal
 import ssl
 import stat
 import subprocess
-import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -33,7 +46,7 @@ from tkinter import filedialog
 
 APP_NAME = "Nakan Video Downloader"
 APP_ID = "NakanVideoDownloader"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SITE_URL = "https://nakan.me/freebies"
 
 IS_WIN = sys.platform.startswith("win")
@@ -212,12 +225,12 @@ def build_ytdlp_cmd(url: str, outdir: str, fmt: str, res, cookies, playlist: boo
         "--ffmpeg-location", str(ffmpeg_path().parent),
         "--js-runtimes", f"deno:{DENO}",
         "-P", outdir,
-        "-o", "%(title).150B [%(id)s].%(ext)s",
+        "-o", ytdlp_template(url),
         "--progress-template",
         f"download:{PROGRESS_TAG} %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.title)s",
         "--print", f"after_move:{DONE_TAG} %(filepath)s",
         "--no-simulate",
-        "--yes-playlist" if playlist else "--no-playlist",
+        "--yes-playlist" if playlist or is_instagram(url) else "--no-playlist",
     ]
     res_key = f"res:{res}" if res else "res"
     if fmt == "audio":
@@ -227,6 +240,37 @@ def build_ytdlp_cmd(url: str, outdir: str, fmt: str, res, cookies, playlist: boo
                 "--merge-output-format", "mp4"]
     else:
         cmd += ["-f", "bv*+ba/b", "-S", f"{res_key},fps", "--merge-output-format", "mp4/mkv"]
+    if cookies:
+        cmd += ["--cookies-from-browser", cookies]
+    cmd.append(url)
+    return cmd
+
+
+def is_instagram(url: str) -> bool:
+    return bool(re.match(r"https?://([a-z0-9-]+\.)*instagram\.com/", url.strip(), re.I))
+
+
+# Instagram files from yt-dlp (videos) and gallery-dl (photos) share one naming
+# scheme, so a carousel lands in post order: user_SHORTCODE_01.jpg, _02.mp4, ...
+IG_YTDLP_TEMPLATE = ("%(channel,uploader_id|instagram)s_%(playlist_id,id)s"
+                     "%(playlist_index&_{:02d}|)s.%(ext)s")
+IG_GALLERY_TEMPLATE = "{username}_{post_shortcode}_{num:>02}.{extension}"
+
+
+def ytdlp_template(url: str) -> str:
+    return IG_YTDLP_TEMPLATE if is_instagram(url) else "%(title).150B [%(id)s].%(ext)s"
+
+
+def gallery_dl_cmd(url: str, outdir: str, cookies, photos_only: bool) -> list:
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--gallery-dl"]
+    else:
+        cmd = [sys.executable, os.path.abspath(__file__), "--gallery-dl"]
+    cmd += ["--config-ignore", "-D", outdir]
+    if is_instagram(url):
+        cmd += ["-f", IG_GALLERY_TEMPLATE]
+        if photos_only:
+            cmd += ["-o", "videos=false"]
     if cookies:
         cmd += ["--cookies-from-browser", cookies]
     cmd.append(url)
@@ -247,15 +291,24 @@ def probe(path: str) -> dict:
     return {"vcodec": v[1] if v else None, "acodec": a[1] if a else None, "duration": dur}
 
 
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv"}
+
+
+def is_video_file(path: str) -> bool:
+    return os.path.splitext(path)[1].lower() in VIDEO_EXTS
+
+
 def friendly_hint(log_text: str, cookies) -> str:
     t = log_text.lower()
     if "could not copy chrome cookie database" in t or "failed to decrypt with dpapi" in t:
         return "Couldn't read Chrome's cookies. Close Chrome completely, or pick Firefox in Cookies."
-    if any(s in t for s in ("sign in to confirm", "login required", "requested content is not available",
+    if any(s in t for s in ("sign in to confirm", "login required", "redirect to login", "authorizationerror", "requested content is not available",
                             "use --cookies", "rate-limit reached", "private video")):
         if not cookies:
             return "This link needs you to be logged in. Pick the browser where you're logged in under Cookies and try again."
         return "The site refused the download even with cookies. Make sure you're logged in on that browser."
+    if "no video formats found" in t:
+        return "This post has no video. If it's an image post on Instagram, pick your browser under Cookies so the photos can be downloaded too."
     if "unsupported url" in t:
         return "This site isn't supported."
     if "unable to download" in t or "connection" in t:
@@ -529,36 +582,22 @@ class App(ctk.CTk):
             self.put("status", f"{prefix}Fetching info…")
             self.put("log", f"→ {url}")
             files, log_lines = [], []
-            cmd = build_ytdlp_cmd(url, o["outdir"], o["fmt"], o["res"], o["cookies"], o["playlist"])
-            try:
-                self.proc = subprocess.Popen(cmd, **popen_kwargs())
-                for line in self.proc.stdout:
-                    line = line.rstrip()
-                    if line.startswith(PROGRESS_TAG):
-                        parts = line[len(PROGRESS_TAG):].strip().split("|", 3)
-                        pct = parts[0].strip().rstrip("%")
-                        try:
-                            self.put("progress", float(pct) / 100)
-                        except ValueError:
-                            pass
-                        title = parts[3] if len(parts) > 3 else ""
-                        speed = parts[1].strip() if len(parts) > 1 else ""
-                        eta = parts[2].strip() if len(parts) > 2 else ""
-                        self.put("status", f"{prefix}{title[:70]}\n{parts[0].strip()}  ·  {speed}  ·  ETA {eta}")
-                    elif line.startswith(DONE_TAG):
-                        files.append(line[len(DONE_TAG):].strip())
-                    elif line:
-                        log_lines.append(line)
-                        self.put("log", line)
-                self.proc.wait()
-            except Exception as e:
-                log_lines.append(str(e))
-                self.put("log", str(e))
+            if o["fmt"] != "audio" and is_instagram(url):
+                # Whole post: videos through yt-dlp, photos through gallery-dl.
+                files += self._run_ytdlp(url, o, prefix, log_lines)
+                if not self.cancelled:
+                    files += self._run_gallery_dl(url, o, prefix, log_lines, photos_only=True)
+            else:
+                files += self._run_ytdlp(url, o, prefix, log_lines)
+                text = "\n".join(log_lines).lower()
+                if (not files and not self.cancelled and o["fmt"] != "audio"
+                        and ("no video formats found" in text or "unsupported url" in text)):
+                    files += self._run_gallery_dl(url, o, prefix, log_lines, photos_only=False)
             if self.cancelled:
                 break
-            if self.proc and self.proc.returncode == 0 and files:
+            if files:
                 for f in files:
-                    if o["fmt"] == "editor":
+                    if o["fmt"] == "editor" and is_video_file(f):
                         f = self._make_editor_friendly(f, prefix) or f
                     self.put("file", f)
                     self.put("log", f"✓ {f}")
@@ -578,6 +617,79 @@ class App(ctk.CTk):
             else:
                 self.put("status", "Done! " + ("Click 'Open folder' to see it." if ok == 1 else f"{ok} downloads finished."), "#7ee787")
         self.put("done")
+
+    def _run_ytdlp(self, url, o, prefix, log_lines) -> list:
+        files = []
+        cmd = build_ytdlp_cmd(url, o["outdir"], o["fmt"], o["res"], o["cookies"], o["playlist"])
+        try:
+            self.proc = subprocess.Popen(cmd, **popen_kwargs())
+            for line in self.proc.stdout:
+                line = line.rstrip()
+                if line.startswith(PROGRESS_TAG):
+                    parts = line[len(PROGRESS_TAG):].strip().split("|", 3)
+                    pct = parts[0].strip().rstrip("%")
+                    try:
+                        self.put("progress", float(pct) / 100)
+                    except ValueError:
+                        pass
+                    title = parts[3] if len(parts) > 3 else ""
+                    speed = parts[1].strip() if len(parts) > 1 else ""
+                    eta = parts[2].strip() if len(parts) > 2 else ""
+                    self.put("status", f"{prefix}{title[:70]}\n{parts[0].strip()}  ·  {speed}  ·  ETA {eta}")
+                elif line.startswith(DONE_TAG):
+                    files.append(line[len(DONE_TAG):].strip())
+                elif line:
+                    log_lines.append(line)
+                    # Photo slides of a carousel are expected to fail in yt-dlp.
+                    if not (is_instagram(url) and "no video formats found" in line.lower()):
+                        self.put("log", line)
+            self.proc.wait()
+        except Exception as e:
+            log_lines.append(str(e))
+            self.put("log", str(e))
+        return [f for f in files if os.path.exists(f)]
+
+    def _run_gallery_dl(self, url, o, prefix, log_lines, photos_only) -> list:
+        self.put("progress", None)
+        self.put("status", f"{prefix}Downloading {'photos' if photos_only else 'images'}…")
+        fd, log_path = tempfile.mkstemp(prefix="nvd_gdl_", suffix=".log")
+        os.close(fd)
+        kw = popen_kwargs()
+        kw["stdout"] = kw["stderr"] = subprocess.DEVNULL
+        kw["env"] = dict(kw["env"], NVD_LOG=log_path)
+        for k in ("text", "encoding", "errors", "bufsize"):
+            kw.pop(k, None)
+        files, pos, buf = [], 0, ""
+        try:
+            self.proc = subprocess.Popen(gallery_dl_cmd(url, o["outdir"], o["cookies"], photos_only), **kw)
+            while True:
+                done = self.proc.poll() is not None
+                with open(log_path, encoding="utf-8", errors="replace") as fh:
+                    fh.seek(pos)
+                    buf += fh.read()
+                    pos = fh.tell()
+                *lines, buf = buf.split("\n")
+                for line in lines:
+                    line = line.rstrip()
+                    path = line[2:] if line.startswith("# ") else line
+                    if path and os.path.isfile(path):
+                        files.append(path)
+                        self.put("status", f"{prefix}Downloaded {len(files)} file{'s' if len(files) > 1 else ''}…")
+                    elif line:
+                        log_lines.append(line)
+                        self.put("log", line)
+                if done:
+                    break
+                time.sleep(0.3)
+        except Exception as e:
+            log_lines.append(str(e))
+            self.put("log", str(e))
+        finally:
+            try:
+                os.remove(log_path)
+            except OSError:
+                pass
+        return files
 
     def _make_editor_friendly(self, path: str, prefix: str):
         """Re-encode to H.264/AAC MP4 only when the downloaded file isn't already."""

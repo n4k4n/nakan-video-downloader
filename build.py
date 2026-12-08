@@ -35,6 +35,7 @@ args = [
     "--name", "Nakan Video Downloader",
     "--icon", str(ROOT / "assets" / "icon.png"),
     "--collect-data", "customtkinter",
+    "--collect-submodules", "gallery_dl",
     "--add-binary", f"{ffmpeg_dst}{SEP}ffmpeg_bin",
 ]
 if IS_WIN:
