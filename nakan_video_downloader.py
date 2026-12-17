@@ -46,7 +46,7 @@ from tkinter import filedialog
 
 APP_NAME = "Nakan Video Downloader"
 APP_ID = "NakanVideoDownloader"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 SITE_URL = "https://nakan.me/freebies"
 
 IS_WIN = sys.platform.startswith("win")
@@ -54,6 +54,24 @@ IS_MAC = sys.platform == "darwin"
 EXE = ".exe" if IS_WIN else ""
 MACHINE = platform.machine().lower()
 IS_ARM = MACHINE in ("arm64", "aarch64")
+
+
+# ---------------------------------------------------------------- links
+
+def split_links(text: str) -> list:
+    """One entry per link, even when two got glued together on one line
+    ("...pin/123/https://...pin/456/"). Duplicates are dropped, order kept."""
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = re.split(r"(?=https?://)", line, flags=re.I)
+        parts = [p.strip() for p in parts if p.strip()]
+        for p in parts or [line]:
+            if p not in out:
+                out.append(p)
+    return out
 
 
 # ---------------------------------------------------------------- paths
@@ -357,8 +375,10 @@ class App(ctk.CTk):
         ctk.CTkLabel(url_row, text="Links (one per line)").grid(row=0, column=0, sticky="w")
         ctk.CTkButton(url_row, text="Paste", width=70, height=24, fg_color="gray25",
                       hover_color="gray30", command=self._paste).grid(row=0, column=1, sticky="e")
-        self.urls = ctk.CTkTextbox(self, height=90, wrap="none")
+        self.urls = ctk.CTkTextbox(self, height=90, wrap="none", undo=True,
+                                   autoseparators=True, maxundo=-1)
         self.urls.grid(row=2, column=0, sticky="ew", pady=(4, 10), **pad)
+        self._bind_url_box()
 
         opts = ctk.CTkFrame(self)
         opts.grid(row=3, column=0, sticky="ew", **pad)
@@ -431,13 +451,68 @@ class App(ctk.CTk):
         self.log.see("end")
         self.log.configure(state="disabled")
 
+    def _bind_url_box(self):
+        box = self.urls._textbox  # the underlying tk.Text
+        mod = "Command" if IS_MAC else "Control"
+        def undo(_e=None):
+            try:
+                box.edit_undo()
+            except Exception:
+                pass
+            return "break"
+        def redo(_e=None):
+            try:
+                box.edit_redo()
+            except Exception:
+                pass
+            return "break"
+        box.bind(f"<{mod}-z>", undo)
+        box.bind(f"<{mod}-Z>", undo if not IS_MAC else redo)  # Caps Lock on Win / Shift on Mac
+        box.bind(f"<{mod}-Shift-z>", redo)
+        box.bind(f"<{mod}-Shift-Z>", redo)
+        if not IS_MAC:
+            box.bind("<Control-y>", redo)
+            box.bind("<Control-Y>", redo)
+        # Ctrl+V / Cmd+V: pasted links always start on their own line
+        box.bind(f"<{mod}-v>", self._paste_in_box)
+        box.bind(f"<{mod}-V>", self._paste_in_box)
+
+    def _paste_in_box(self, _e=None):
+        try:
+            text = self.clipboard_get().strip()
+        except Exception:
+            return "break"
+        if not text:
+            return "break"
+        box = self.urls._textbox
+        box.edit_separator()
+        try:
+            box.delete("sel.first", "sel.last")
+        except Exception:
+            pass
+        before = box.get("insert linestart", "insert")
+        after = box.get("insert", "insert lineend")
+        if re.match(r"https?://", text, re.I) and (before.strip() or after.strip()):
+            text = ("\n" if before.strip() else "") + text + ("\n" if after.strip() else "")
+        box.insert("insert", text)
+        box.edit_separator()
+        box.see("insert")
+        return "break"
+
     def _paste(self):
         try:
             text = self.clipboard_get().strip()
         except Exception:
             return
-        cur = self.urls.get("1.0", "end").strip()
-        self.urls.insert("end", ("\n" if cur else "") + text)
+        if not text:
+            return
+        box = self.urls._textbox
+        box.edit_separator()
+        cur = box.get("1.0", "end-1c")
+        prefix = "\n" if cur.strip() and not cur.endswith("\n") else ""
+        box.insert("end-1c", prefix + text + "\n")
+        box.edit_separator()
+        box.see("end")
 
     def _pick_folder(self):
         d = filedialog.askdirectory(initialdir=self.outdir.get() or default_download_dir())
@@ -550,7 +625,7 @@ class App(ctk.CTk):
 
     # ---- download
     def _start(self):
-        urls = [u.strip() for u in self.urls.get("1.0", "end").splitlines() if u.strip()]
+        urls = split_links(self.urls.get("1.0", "end"))
         if not urls:
             self.status.configure(text="Paste at least one link.", text_color="#ffb86b")
             return
