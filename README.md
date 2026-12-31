@@ -1,6 +1,6 @@
 # Nakan Video Downloader
 
-Download videos from YouTube, Reddit, Instagram and 1000+ sites as MP4 files ready for After Effects and Premiere. No terminal, nothing to install.
+Download videos from YouTube, Reddit, Instagram, Threads and 1000+ sites as MP4 files ready for After Effects and Premiere. No terminal, nothing to install.
 
 ![Nakan Video Downloader](assets/screenshot.png)
 
@@ -14,7 +14,9 @@ I used to keep a note with yt-dlp commands and paste them into the terminal ever
 - **Max resolution** cap (4K, 1440p, 1080p, 720p) to skip long downloads and conversions.
 - **Whole Instagram posts.** Carousels come down complete, photos and videos, named in post order (`user_POST_01.jpg`, `user_POST_02.mp4`…). Image posts on other sites (Reddit galleries, X, Pinterest…) are downloaded too, via [gallery-dl](https://github.com/mikf/gallery-dl), which is built in.
 - **Cookies from your browser** for sites that need you logged in. Instagram photos usually need it.
+- **Threads posts.** Videos and photos from Threads, which yt-dlp doesn't support yet, read straight from the post page (share links work too).
 - Several links at once, one per line, and whole playlists when you want them.
+- **One folder per link** (optional): each video, playlist or post goes into its own folder, named after it.
 - Windows and macOS (Apple Silicon and Intel).
 
 ## Download
@@ -39,7 +41,7 @@ The app isn't signed with a paid Apple/Microsoft certificate, so the first time 
    - *Original (no conversion)* for the exact file the site serves.
    - *Audio only (MP3)*.
 4. Optionally set a **Max resolution**.
-5. For Instagram (needed for the photos in a post), private or age-restricted videos, choose the browser where you're logged in under **Cookies from browser**. On Windows, Firefox is the most reliable; Chrome needs to be fully closed. On Mac, Safari may ask for Full Disk Access.
+5. For Instagram (needed for the photos in a post), Threads posts that ask you to log in, private or age-restricted videos, choose the browser where you're logged in under **Cookies from browser**. On Windows, Firefox is the most reliable; Chrome needs to be fully closed. On Mac, Safari may ask for Full Disk Access.
 6. Check **Save to** (Downloads by default) and click **Download**.
 7. When it's done, click **Open folder** to find the file.
 

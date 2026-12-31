@@ -46,7 +46,7 @@ from tkinter import filedialog
 
 APP_NAME = "Nakan Video Downloader"
 APP_ID = "NakanVideoDownloader"
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 SITE_URL = "https://nakan.me/freebies"
 
 IS_WIN = sys.platform.startswith("win")
@@ -165,8 +165,8 @@ def deno_url() -> str:
 SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 
 
-def http_download(url: str, dest: Path, on_progress) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_ID}/{VERSION}"})
+def http_download(url: str, dest: Path, on_progress, headers=None) -> None:
+    req = urllib.request.Request(url, headers=headers or {"User-Agent": f"{APP_ID}/{VERSION}"})
     tmp = dest.with_name(dest.name + ".part")
     with urllib.request.urlopen(req, context=SSL_CTX, timeout=60) as r, open(tmp, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
@@ -235,6 +235,7 @@ COOKIES = {"None": None, "Chrome": "chrome", "Firefox": "firefox", "Edge": "edge
 
 PROGRESS_TAG = "__P__"
 DONE_TAG = "__DONE__"
+PLAYLIST_TAG = "__PLAYLIST__"
 
 
 def build_ytdlp_cmd(url: str, outdir: str, fmt: str, res, cookies, playlist: bool) -> list:
@@ -247,6 +248,7 @@ def build_ytdlp_cmd(url: str, outdir: str, fmt: str, res, cookies, playlist: boo
         "--progress-template",
         f"download:{PROGRESS_TAG} %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.title)s",
         "--print", f"after_move:{DONE_TAG} %(filepath)s",
+        "--print", f"before_dl:{PLAYLIST_TAG} %(playlist_title|)s",
         "--no-simulate",
         "--yes-playlist" if playlist or is_instagram(url) else "--no-playlist",
     ]
@@ -262,6 +264,149 @@ def build_ytdlp_cmd(url: str, outdir: str, fmt: str, res, cookies, playlist: boo
         cmd += ["--cookies-from-browser", cookies]
     cmd.append(url)
     return cmd
+
+
+def folder_name_for(files: list, title=None) -> str:
+    """Folder name: the playlist title, or the first file: 'Title [id].mp4' -> 'Title',
+    'user_SHORTCODE_01.jpg' -> 'user_SHORTCODE'."""
+    stem = title or Path(files[0]).stem
+    stem = re.sub(r"\s*\[[^\]]*\]$", "", stem)        # yt-dlp's " [id]"
+    stem = re.sub(r"_\d{2}$", "", stem)                 # carousel number
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(" .")
+    return (stem[:120].rstrip(" .") or "Download")
+
+
+def move_to_named_folder(tmp: Path, files: list, title=None) -> list:
+    """Rename the per-link temp folder after its video (adding ' (2)' if taken)."""
+    target = tmp.parent / folder_name_for(files, title)
+    n = 2
+    base = target
+    while target.exists():
+        target = base.with_name(f"{base.name} ({n})")
+        n += 1
+    try:
+        os.replace(tmp, target)
+    except OSError:
+        return files
+    out = []
+    for f in files:
+        try:
+            out.append(str(target / Path(f).relative_to(tmp)))
+        except ValueError:
+            out.append(f)
+    return out
+
+
+# ---------------------------------------------------------------- Threads
+# Neither yt-dlp nor gallery-dl supports Threads, so posts are read here: the post page
+# embeds its data as JSON (video_versions / image_versions2 / carousel_media, the same
+# shape as Instagram), with the og:video tag as a fallback.
+
+BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+THREADS_RE = re.compile(r"https?://(www\.)?threads\.(com|net)/", re.I)
+THREADS_NO_MEDIA = "threads: no video or photo found in this post"
+
+
+def is_threads(url: str) -> bool:
+    return bool(THREADS_RE.match(url.strip()))
+
+
+def threads_cookie_header(browser) -> str:
+    """Cookies for threads.com from the chosen browser, read with the bundled gallery-dl."""
+    if not browser:
+        return ""
+    import gallery_dl.cookies as gcookies
+    jar = gcookies.load_cookies((browser, None, None, None, ".threads.com"))
+    return "; ".join(f"{c.name}={c.value}" for c in jar if getattr(c, "value", None))
+
+
+def threads_fetch(url: str, cookie: str = ""):
+    headers = {"User-Agent": BROWSER_UA,
+               "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+               "Accept-Language": "en-US,en;q=0.9",
+               "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none", "Sec-Fetch-Dest": "document"}
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, context=SSL_CTX, timeout=30) as r:
+        return r.geturl(), r.read().decode("utf-8", "replace")
+
+
+def threads_post_code(url: str):
+    m = re.search(r"/post/([A-Za-z0-9_-]+)", url or "")
+    return m[1] if m else None
+
+
+def _json_blobs(html: str):
+    for m in re.finditer(r"<script[^>]*type=\"application/json\"[^>]*>(.*?)</script>", html, re.S):
+        try:
+            yield json.loads(m[1])
+        except ValueError:
+            continue
+
+
+def _dicts(obj):
+    stack = [obj]
+    while stack:
+        o = stack.pop()
+        if isinstance(o, dict):
+            yield o
+            stack.extend(o.values())
+        elif isinstance(o, list):
+            stack.extend(o)
+
+
+def _media_ext(url: str, default: str) -> str:
+    m = re.search(r"\.(jpe?g|png|webp|heic|mp4|mov)(?:\?|$)", url.split("#")[0], re.I)
+    return (m[1].lower().replace("jpeg", "jpg")) if m else default
+
+
+def threads_items_from_post(post: dict) -> list:
+    """[(url, ext)] for a post dict, carousel in order."""
+    items = []
+    for m in (post.get("carousel_media") or [post]):
+        if not isinstance(m, dict):
+            continue
+        vids = [v for v in (m.get("video_versions") or []) if isinstance(v, dict) and v.get("url")]
+        if vids:
+            best = max(vids, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+            items.append((best["url"], _media_ext(best["url"], "mp4")))
+            continue
+        cands = [c for c in ((m.get("image_versions2") or {}).get("candidates") or [])
+                 if isinstance(c, dict) and c.get("url")]
+        if cands:
+            best = max(cands, key=lambda c: (c.get("width") or 0) * (c.get("height") or 0))
+            items.append((best["url"], _media_ext(best["url"], "jpg")))
+    return items
+
+
+def threads_media(html: str, code):
+    """(username, code, [(url, ext)]) for the post `code` on a Threads page."""
+    posts = [d for blob in _json_blobs(html) for d in _dicts(blob)
+             if isinstance(d.get("code"), str)
+             and any(k in d for k in ("video_versions", "image_versions2", "carousel_media"))]
+    if code:
+        posts = [p for p in posts if p["code"] == code]
+    best, items = None, []
+    for p in posts:  # the same post can appear several times; keep the fullest copy
+        got = threads_items_from_post(p)
+        if len(got) > len(items):
+            best, items = p, got
+    user = None
+    if best:
+        user = (best.get("user") or {}).get("username")
+        code = code or best.get("code")
+    if not items:  # fallback: the page's og:video tag
+        for prop in ("og:video:secure_url", "og:video", "og:video:url"):
+            m = re.search(r'<meta[^>]+property="%s"[^>]+content="([^"]+)"' % re.escape(prop), html)
+            if m:
+                items = [(m[1].replace("&amp;", "&"), "mp4")]
+                break
+    if not user:
+        m = re.search(r"threads\.(?:com|net)/@([A-Za-z0-9._]+)", html)
+        user = m[1] if m else None
+    return user, code, items
 
 
 def is_instagram(url: str) -> bool:
@@ -327,6 +472,11 @@ def friendly_hint(log_text: str, cookies) -> str:
         return "The site refused the download even with cookies. Make sure you're logged in on that browser."
     if "no video formats found" in t:
         return "This post has no video. If it's an image post on Instagram, pick your browser under Cookies so the photos can be downloaded too."
+    if THREADS_NO_MEDIA in t:
+        if not cookies:
+            return ("Couldn't find a video or photo in this Threads post. If Threads asks you to log in "
+                    "to see it, pick your browser under Cookies and try again.")
+        return "Couldn't find a video or photo in this Threads post, even logged in."
     if "unsupported url" in t:
         return "This site isn't supported."
     if "unable to download" in t or "connection" in t:
@@ -402,7 +552,11 @@ class App(ctk.CTk):
                               ).grid(row=1, column=col, sticky="ew", padx=10, pady=(2, 6))
         self.playlist = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(opts, text="Download the whole playlist when the link has one",
-                        variable=self.playlist).grid(row=2, column=0, columnspan=3, sticky="w", padx=10, pady=(2, 10))
+                        variable=self.playlist).grid(row=2, column=0, columnspan=3, sticky="w", padx=10, pady=(2, 4))
+        self.subfolders = ctk.BooleanVar(value=bool(self.settings.get("subfolders", False)))
+        ctk.CTkCheckBox(opts, text="Put each link in its own folder (named after the video)",
+                        variable=self.subfolders, command=self._save_settings
+                        ).grid(row=3, column=0, columnspan=3, sticky="w", padx=10, pady=(4, 10))
 
         folder = ctk.CTkFrame(self, fg_color="transparent")
         folder.grid(row=4, column=0, sticky="ew", pady=(10, 0), **pad)
@@ -539,7 +693,8 @@ class App(ctk.CTk):
 
     def _save_settings(self):
         self.settings.update(format=self.fmt.get(), res=self.res.get(),
-                             cookies=self.cookies.get(), outdir=self.outdir.get())
+                             cookies=self.cookies.get(), outdir=self.outdir.get(),
+                             subfolders=bool(self.subfolders.get()))
         save_json(SETTINGS_FILE, self.settings)
 
     def _set_busy(self, busy: bool):
@@ -639,7 +794,8 @@ class App(ctk.CTk):
         self.cancelled = False
         self._set_busy(True)
         opts = dict(outdir=outdir, fmt=FORMATS[self.fmt.get()], res=RESOLUTIONS[self.res.get()],
-                    cookies=COOKIES[self.cookies.get()], playlist=self.playlist.get())
+                    cookies=COOKIES[self.cookies.get()], playlist=self.playlist.get(),
+                    subfolders=bool(self.subfolders.get()))
         threading.Thread(target=self._download_worker, args=(urls, opts), daemon=True).start()
 
     def _cancel(self):
@@ -649,7 +805,9 @@ class App(ctk.CTk):
 
     def _download_worker(self, urls, o):
         ok, failed = 0, 0
+        base = o
         for i, url in enumerate(urls, 1):
+            o = base
             if self.cancelled:
                 break
             prefix = f"[{i}/{len(urls)}] " if len(urls) > 1 else ""
@@ -657,7 +815,17 @@ class App(ctk.CTk):
             self.put("status", f"{prefix}Fetching info…")
             self.put("log", f"→ {url}")
             files, log_lines = [], []
-            if o["fmt"] != "audio" and is_instagram(url):
+            self.link_title = None
+            link_dir = None
+            if o.get("subfolders"):
+                # download into a temporary folder, rename it after the video once we know the title
+                link_dir = Path(o["outdir"]) / f".nvd-download-{os.getpid()}-{i:02d}"
+                shutil.rmtree(link_dir, ignore_errors=True)
+                link_dir.mkdir(parents=True, exist_ok=True)
+                o = dict(o, outdir=str(link_dir))
+            if is_threads(url):
+                files += self._run_threads(url, o, prefix, log_lines)
+            elif o["fmt"] != "audio" and is_instagram(url):
                 # Whole post: videos through yt-dlp, photos through gallery-dl.
                 files += self._run_ytdlp(url, o, prefix, log_lines)
                 if not self.cancelled:
@@ -669,15 +837,25 @@ class App(ctk.CTk):
                         and ("no video formats found" in text or "unsupported url" in text)):
                     files += self._run_gallery_dl(url, o, prefix, log_lines, photos_only=False)
             if self.cancelled:
+                if link_dir:
+                    shutil.rmtree(link_dir, ignore_errors=True)
                 break
             if files:
+                final = []
                 for f in files:
                     if o["fmt"] == "editor" and is_video_file(f):
                         f = self._make_editor_friendly(f, prefix) or f
+                    final.append(f)
+                if link_dir:
+                    final = move_to_named_folder(link_dir, final,
+                                                 self.link_title if len(final) > 1 else None)
+                for f in final:
                     self.put("file", f)
                     self.put("log", f"✓ {f}")
                 ok += 1
             else:
+                if link_dir:
+                    shutil.rmtree(link_dir, ignore_errors=True)
                 failed += 1
                 hint = friendly_hint("\n".join(log_lines), o["cookies"])
                 self.put("status", f"{prefix}Download failed. {hint}".strip(), "#ff7b72")
@@ -711,6 +889,10 @@ class App(ctk.CTk):
                     speed = parts[1].strip() if len(parts) > 1 else ""
                     eta = parts[2].strip() if len(parts) > 2 else ""
                     self.put("status", f"{prefix}{title[:70]}\n{parts[0].strip()}  ·  {speed}  ·  ETA {eta}")
+                elif line.startswith(PLAYLIST_TAG):
+                    t = line[len(PLAYLIST_TAG):].strip()
+                    if t and t != "NA" and not is_instagram(url):
+                        self.link_title = t
                 elif line.startswith(DONE_TAG):
                     files.append(line[len(DONE_TAG):].strip())
                 elif line:
@@ -723,6 +905,59 @@ class App(ctk.CTk):
             log_lines.append(str(e))
             self.put("log", str(e))
         return [f for f in files if os.path.exists(f)]
+
+    def _run_threads(self, url, o, prefix, log_lines) -> list:
+        self.put("progress", None)
+        self.put("status", f"{prefix}Reading the Threads post…")
+        files = []
+        try:
+            cookie = ""
+            if o["cookies"]:
+                try:
+                    cookie = threads_cookie_header(o["cookies"])
+                except Exception as e:
+                    msg = f"Couldn't read the browser cookies: {e}"
+                    log_lines.append(msg)
+                    self.put("log", msg)
+            final_url, html = threads_fetch(url, cookie)
+            code = threads_post_code(final_url) or threads_post_code(url)
+            user, code, items = threads_media(html, code)
+            if o["fmt"] == "audio":
+                items = [i for i in items if i[1] in ("mp4", "mov")]
+            if not items:
+                log_lines.append(THREADS_NO_MEDIA)
+                self.put("log", THREADS_NO_MEDIA)
+                return []
+            base = f"{user or 'threads'}_{code or 'post'}"
+            for n, (murl, ext) in enumerate(items, 1):
+                if self.cancelled:
+                    break
+                name = base + (f"_{n:02d}" if len(items) > 1 else "")
+                dest = Path(o["outdir"]) / f"{name}.{ext}"
+                k = 2
+                while dest.exists():
+                    dest = Path(o["outdir"]) / f"{name} ({k}).{ext}"
+                    k += 1
+                label = f"{prefix}{base}" + (f"  ·  {n} of {len(items)}" if len(items) > 1 else "")
+
+                def prog(done, total, label=label):
+                    if total:
+                        self.put("progress", done / total)
+                        self.put("status", f"{label}\n{done / total:.0%}  ·  {done / 1048576:.1f} of {total / 1048576:.1f} MB")
+                http_download(murl, dest, prog, headers={"User-Agent": BROWSER_UA,
+                                                         "Referer": "https://www.threads.com/"})
+                if o["fmt"] == "audio":
+                    mp3 = dest.with_suffix(".mp3")
+                    p = subprocess.run([str(ffmpeg_path()), "-v", "error", "-y", "-i", str(dest), "-vn",
+                                        "-c:a", "libmp3lame", "-q:a", "0", str(mp3)], **popen_kwargs())
+                    if p.returncode == 0 and mp3.exists():
+                        dest.unlink(missing_ok=True)
+                        dest = mp3
+                files.append(str(dest))
+        except Exception as e:
+            log_lines.append(str(e))
+            self.put("log", str(e))
+        return files
 
     def _run_gallery_dl(self, url, o, prefix, log_lines, photos_only) -> list:
         self.put("progress", None)
